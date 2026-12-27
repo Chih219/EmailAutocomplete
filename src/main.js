@@ -1,9 +1,11 @@
 (() => {
   const MAIN_SHOWN_EVENT = "main-window-shown";
   const MODES = new Set(["top_right", "follow_input"]);
+  const AUTO_CLOSE_VALUES = new Set([3, 5, 10, 20]);
   const { invoke } = window.__TAURI__.core;
   const appWindow = window.__TAURI__.window.getCurrentWindow();
   const form = document.getElementById("settings-form");
+  const autoCloseSelect = document.getElementById("auto-close-seconds");
   const saveButton = document.getElementById("save-button");
   const status = document.getElementById("save-status");
   let loadGeneration = 0;
@@ -24,6 +26,12 @@
     if (input) {
       input.checked = true;
     }
+
+    const seconds =
+      settings && AUTO_CLOSE_VALUES.has(settings.bubble_auto_close_seconds)
+        ? settings.bubble_auto_close_seconds
+        : 5;
+    autoCloseSelect.value = String(seconds);
   }
 
   async function loadSettings() {
@@ -58,8 +66,13 @@
 
     const data = new FormData(form);
     const mode = String(data.get("bubble-position") || "");
+    const seconds = Number(data.get("auto-close-seconds"));
     if (!MODES.has(mode)) {
       setStatus("请选择有效的定位模式", "error");
+      return;
+    }
+    if (!AUTO_CLOSE_VALUES.has(seconds)) {
+      setStatus("请选择有效的自动关闭时间", "error");
       return;
     }
 
@@ -67,7 +80,12 @@
     saveButton.disabled = true;
     setStatus("正在保存...", "");
     try {
-      const settings = await invoke("set_bubble_position_mode", { mode });
+      const settings = await invoke("update_settings", {
+        settings: {
+          bubble_position: mode,
+          bubble_auto_close_seconds: seconds,
+        },
+      });
       applySettings(settings);
       setStatus("修改已生效", "success");
     } catch (error) {

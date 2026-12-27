@@ -71,6 +71,36 @@ fn get_settings(store: tauri::State<'_, SettingsStore>) -> AppSettings {
     store.get()
 }
 
+fn reschedule_active_auto_close(app: &AppHandle, settings: &SettingsStore) {
+    let Some(bubble_state) = app.try_state::<BubbleState>() else {
+        return;
+    };
+    let Some(lifecycle) = app.try_state::<WebViewLifecycle>() else {
+        return;
+    };
+    bubble_window::schedule_auto_close_for_active(
+        app,
+        bubble_state.inner(),
+        lifecycle.inner(),
+        settings,
+    );
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    settings: AppSettings,
+    store: tauri::State<'_, SettingsStore>,
+) -> Result<AppSettings, String> {
+    let updated = store.set(settings)?;
+    reschedule_active_auto_close(&app, &store);
+    diagnostics::write(format_args!(
+        "settings.updated position={:?} auto_close_seconds={}",
+        updated.bubble_position, updated.bubble_auto_close_seconds
+    ));
+    Ok(updated)
+}
+
 #[tauri::command]
 fn set_bubble_position_mode(
     mode: BubblePositionMode,
@@ -80,6 +110,21 @@ fn set_bubble_position_mode(
     diagnostics::write(format_args!(
         "settings.bubble_position mode={:?}",
         updated.bubble_position
+    ));
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_bubble_auto_close_seconds(
+    app: AppHandle,
+    seconds: u32,
+    store: tauri::State<'_, SettingsStore>,
+) -> Result<AppSettings, String> {
+    let updated = store.set_bubble_auto_close_seconds(seconds)?;
+    reschedule_active_auto_close(&app, &store);
+    diagnostics::write(format_args!(
+        "settings.auto_close_seconds value={}",
+        updated.bubble_auto_close_seconds
     ));
     Ok(updated)
 }
@@ -309,14 +354,26 @@ pub fn run() {
 
             let bubble_state = BubbleState::new();
             let selection_state = bubble_state.clone();
+            let selection_app = app.handle().clone();
+            let selection_lifecycle = lifecycle.clone();
+            let selection_settings = settings.clone();
             app.listen(CANDIDATE_SELECTED_EVENT, move |event| {
                 match serde_json::from_str::<CandidateSelectedPayload>(event.payload()) {
                     Ok(payload) => {
-                        selection_state.update_selected(payload.index, &payload.suffix);
+                        let updated =
+                            selection_state.update_selected(payload.index, &payload.suffix);
                         diagnostics::write(format_args!(
                             "candidate.selected index={} suffix={}",
                             payload.index, payload.suffix
                         ));
+                        if updated {
+                            bubble_window::schedule_auto_close_for_active(
+                                &selection_app,
+                                &selection_state,
+                                &selection_lifecycle,
+                                &selection_settings,
+                            );
+                        }
                     }
                     Err(error) => {
                         eprintln!("[selection] invalid candidate-selected payload: {error}");
@@ -328,24 +385,34 @@ pub fn run() {
                 app.handle().clone(),
                 bubble_state.clone(),
                 lifecycle.clone(),
-                settings,
+                settings.clone(),
             )
             .map_err(std::io::Error::other)?;
             let adoption_writer =
-                AdoptionWriter::start(app.handle().clone(), bubble_state.clone(), lifecycle)
+                AdoptionWriter::start(app.handle().clone(), bubble_state.clone(), lifecycle.clone())
                     .map_err(std::io::Error::other)?;
 
             let click_state = bubble_state.clone();
             let click_writer = adoption_writer.clone();
+            let click_app = app.handle().clone();
+            let click_lifecycle = lifecycle.clone();
+            let click_settings = settings.clone();
             app.listen(CANDIDATE_CLICKED_EVENT, move |event| {
                 match serde_json::from_str::<CandidateSelectedPayload>(event.payload()) {
                     Ok(payload) => {
                         if let Some(request) =
                             click_state.on_candidate_clicked(payload.index, &payload.suffix)
                         {
+                            bubble_window::cancel_auto_close();
                             let session_id = request.session_id;
                             if let Err(error) = click_writer.submit(request) {
                                 click_state.abort_tab_handling(session_id);
+                                bubble_window::schedule_auto_close_for_active(
+                                    &click_app,
+                                    &click_state,
+                                    &click_lifecycle,
+                                    &click_settings,
+                                );
                                 diagnostics::write(format_args!(
                                     "candidate.click.submit_failed error={error}"
                                 ));
@@ -360,13 +427,23 @@ pub fn run() {
 
             let hook_bubble_state = bubble_state.clone();
             let hook_adoption_writer = adoption_writer.clone();
+            let hook_app = app.handle().clone();
+            let hook_lifecycle = lifecycle.clone();
+            let hook_settings = settings.clone();
             let on_tab_key_down = Arc::new(move || match hook_bubble_state.on_tab_key_down() {
                 TabKeyAction::PassThrough => false,
                 TabKeyAction::InterceptOnly => true,
                 TabKeyAction::StartAdoption(request) => {
+                    bubble_window::cancel_auto_close();
                     let session_id = request.session_id;
                     if let Err(error) = hook_adoption_writer.submit(request) {
                         hook_bubble_state.abort_tab_handling(session_id);
+                        bubble_window::schedule_auto_close_for_active(
+                            &hook_app,
+                            &hook_bubble_state,
+                            &hook_lifecycle,
+                            &hook_settings,
+                        );
                         eprintln!("[selection] failed to submit adoption request: {error}");
                     }
                     true
@@ -391,7 +468,9 @@ pub fn run() {
             set_diagnostics_enabled,
             diagnostics_enabled,
             get_settings,
-            set_bubble_position_mode
+            update_settings,
+            set_bubble_position_mode,
+            set_bubble_auto_close_seconds
         ])
         .build(tauri::generate_context!())
         .expect("error while building EmailAutocomplete");

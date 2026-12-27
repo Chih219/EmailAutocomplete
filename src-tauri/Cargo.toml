@@ -1,6 +1,6 @@
 [package]
 name = "email-autocomplete"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "A Windows email address autocomplete utility built with Tauri 2"
 license = "MIT"

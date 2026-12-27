@@ -1,4 +1,13 @@
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::{
@@ -22,7 +31,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    bubble_state::BubbleState,
+    bubble_state::{AutoCloseToken, BubbleInputEvent, BubbleInputUpdate, BubbleState},
     diagnostics,
     settings::{BubblePositionMode, SettingsStore},
     webview_lifecycle::{ManagedWindow, WebViewLifecycle},
@@ -44,7 +53,57 @@ const TOP_RIGHT_MARGIN: i32 = 16;
 const SAFE_SCREEN_MARGIN: i32 = 8;
 const WECHAT_EDGE_OFFSET: i32 = 24;
 const WECHAT_BOTTOM_INSET: i32 = 180;
+const INVALID_INPUT_GRACE: Duration = Duration::from_secs(2);
 const BUBBLE_SUBCLASS_ID: usize = 0x4541_4255;
+
+struct AutoCloseJob {
+    token: AutoCloseToken,
+    app: AppHandle,
+    state: BubbleState,
+    lifecycle: WebViewLifecycle,
+    delay: Duration,
+}
+
+enum AutoCloseCommand {
+    Schedule(AutoCloseJob),
+    Cancel,
+}
+
+static AUTO_CLOSE_TX: OnceLock<Option<Sender<AutoCloseCommand>>> = OnceLock::new();
+
+struct TimerDeadline<T> {
+    current: Option<(Instant, T)>,
+}
+
+impl<T> TimerDeadline<T> {
+    fn new() -> Self {
+        Self { current: None }
+    }
+
+    fn schedule(&mut self, now: Instant, delay: Duration, job: T) {
+        self.current = Some((now + delay, job));
+    }
+
+    fn cancel(&mut self) {
+        self.current = None;
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.current.as_ref().map(|(deadline, _)| *deadline)
+    }
+
+    fn take_expired(&mut self, now: Instant) -> Option<T> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(deadline, _)| now >= *deadline)
+        {
+            self.current.take().map(|(_, job)| job)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenBounds {
@@ -120,7 +179,23 @@ pub fn show_candidates(
             is_wechat,
             target_hwnd,
         ) {
-            Ok(()) => state_on_main.mark_visible(session_id),
+            Ok(()) => {
+                state_on_main.mark_visible(session_id);
+                if let Some(token) = state_on_main.bump_auto_close_revision(Some(session_id)) {
+                    schedule_auto_close(
+                        token,
+                        &app_on_main,
+                        &state_on_main,
+                        &lifecycle_on_main,
+                        settings_on_main.auto_close_duration(),
+                    );
+                    diagnostics::write(format_args!(
+                        "bubble.auto_close.scheduled session={} seconds={}",
+                        session_id,
+                        settings_on_main.get().bubble_auto_close_seconds
+                    ));
+                }
+            }
             Err(error) => {
                 state_on_main.cancel_session(session_id);
                 eprintln!("[bubble] failed to show candidates: {error}");
@@ -143,29 +218,269 @@ pub fn hide_for_session(
     let lifecycle_on_main = lifecycle.clone();
 
     if let Err(error) = app.run_on_main_thread(move || {
-        if !state_on_main.is_current_session(session_id) {
-            return;
-        }
-
-        let _ = app_on_main.emit(BUBBLE_HIDDEN_EVENT, ());
-        if let Some(window) = app_on_main.get_webview_window(BUBBLE_LABEL) {
-            if let Err(error) = window.hide() {
-                eprintln!("[bubble] failed to hide bubble window: {error}");
-            }
-            lifecycle_on_main.on_hidden(&app_on_main, ManagedWindow::Bubble);
-        }
-
-        state_on_main.finish_session(session_id);
+        hide_session_on_main(
+            &app_on_main,
+            &state_on_main,
+            &lifecycle_on_main,
+            session_id,
+        );
     }) {
+        cancel_auto_close();
         state.finish_session(session_id);
         eprintln!("[bubble] failed to schedule hide on main thread: {error}");
     }
+}
+
+fn hide_session_on_main(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    session_id: u64,
+) {
+    if !state.is_current_session(session_id) {
+        return;
+    }
+
+    cancel_auto_close();
+    let _ = app.emit(BUBBLE_HIDDEN_EVENT, ());
+    if let Some(window) = app.get_webview_window(BUBBLE_LABEL) {
+        if let Err(error) = window.hide() {
+            eprintln!("[bubble] failed to hide bubble window: {error}");
+        }
+        lifecycle.on_hidden(app, ManagedWindow::Bubble);
+    }
+    state.finish_session(session_id);
 }
 
 pub fn emit_notice(app: &AppHandle, message: &str) {
     diagnostics::write(format_args!("bubble.notice message={message:?}"));
     if let Err(error) = app.emit(BUBBLE_NOTICE_EVENT, message.to_string()) {
         eprintln!("[bubble] failed to emit notice: {error}");
+    }
+}
+
+pub fn handle_active_bubble_input(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    settings: &SettingsStore,
+    event: BubbleInputEvent,
+) {
+    if event == BubbleInputEvent::NewAt {
+        if let Some(session_id) = state.mark_invalid_for_new_at() {
+            diagnostics::write(format_args!(
+                "bubble.input.new_at session={} grace_ms={}",
+                session_id,
+                INVALID_INPUT_GRACE.as_millis()
+            ));
+            schedule_activity_timer(
+                session_id,
+                app,
+                state,
+                lifecycle,
+                INVALID_INPUT_GRACE,
+                "invalid_new_at",
+            );
+        }
+        return;
+    }
+
+    match state.apply_input(event) {
+        Some(BubbleInputUpdate::Valid {
+            session_id,
+            candidates,
+        }) => {
+            if let Err(error) = app.emit(CANDIDATES_EVENT, candidates) {
+                eprintln!("[bubble] failed to update candidates after typing: {error}");
+            }
+            diagnostics::write(format_args!(
+                "bubble.input.valid session={} event={event:?}",
+                session_id
+            ));
+            schedule_activity_timer(
+                session_id,
+                app,
+                state,
+                lifecycle,
+                settings.auto_close_duration(),
+                "valid_input",
+            );
+        }
+        Some(BubbleInputUpdate::Invalid { session_id }) => {
+            diagnostics::write(format_args!(
+                "bubble.input.invalid session={} event={event:?} grace_ms={}",
+                session_id,
+                INVALID_INPUT_GRACE.as_millis()
+            ));
+            schedule_activity_timer(
+                session_id,
+                app,
+                state,
+                lifecycle,
+                INVALID_INPUT_GRACE,
+                "invalid_input",
+            );
+        }
+        None => {}
+    }
+}
+
+pub fn schedule_auto_close_for_active(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    settings: &SettingsStore,
+) {
+    let Some(candidates_valid) = state.active_candidates_valid() else {
+        return;
+    };
+    let delay = if candidates_valid {
+        settings.auto_close_duration()
+    } else {
+        INVALID_INPUT_GRACE
+    };
+    let Some(token) = state.bump_auto_close_revision(None) else {
+        return;
+    };
+    schedule_auto_close(token, app, state, lifecycle, delay);
+    diagnostics::write(format_args!(
+        "bubble.auto_close.reset session={} revision={} delay_ms={} candidates_valid={}",
+        token.session_id,
+        token.revision,
+        delay.as_millis(),
+        candidates_valid
+    ));
+}
+
+pub fn cancel_auto_close() {
+    send_auto_close_command(AutoCloseCommand::Cancel);
+}
+
+fn schedule_activity_timer(
+    session_id: u64,
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    delay: Duration,
+    reason: &'static str,
+) {
+    let Some(token) = state.bump_auto_close_revision(Some(session_id)) else {
+        return;
+    };
+    schedule_auto_close(token, app, state, lifecycle, delay);
+    diagnostics::write(format_args!(
+        "bubble.auto_close.scheduled session={} revision={} delay_ms={} reason={}",
+        token.session_id,
+        token.revision,
+        delay.as_millis(),
+        reason
+    ));
+}
+
+fn schedule_auto_close(
+    token: AutoCloseToken,
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    delay: Duration,
+) {
+    send_auto_close_command(AutoCloseCommand::Schedule(AutoCloseJob {
+        token,
+        app: app.clone(),
+        state: state.clone(),
+        lifecycle: lifecycle.clone(),
+        delay,
+    }));
+}
+
+fn send_auto_close_command(command: AutoCloseCommand) {
+    let Some(sender) = auto_close_sender() else {
+        return;
+    };
+    if sender.send(command).is_err() {
+        diagnostics::write(format_args!("bubble.auto_close.worker_unavailable"));
+    }
+}
+
+fn auto_close_sender() -> Option<&'static Sender<AutoCloseCommand>> {
+    AUTO_CLOSE_TX
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            match thread::Builder::new()
+                .name("email-autocomplete-bubble-timer".to_string())
+                .spawn(move || auto_close_worker(receiver))
+            {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    eprintln!("[bubble] failed to start auto-close timer worker: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn auto_close_worker(receiver: Receiver<AutoCloseCommand>) {
+    let mut timer = TimerDeadline::new();
+
+    loop {
+        let command = match timer.next_deadline() {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match receiver.recv_timeout(remaining) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match receiver.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+
+        match command {
+            Some(AutoCloseCommand::Schedule(job)) => {
+                let delay = job.delay;
+                timer.schedule(Instant::now(), delay, job);
+            }
+            Some(AutoCloseCommand::Cancel) => {
+                timer.cancel();
+            }
+            None => {
+                let Some(job) = timer.take_expired(Instant::now()) else {
+                    continue;
+                };
+                let AutoCloseJob {
+                    token,
+                    app,
+                    state,
+                    lifecycle,
+                    ..
+                } = job;
+                let main_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if !state.claim_auto_close(token) {
+                        diagnostics::write(format_args!(
+                            "bubble.auto_close.stale session={} revision={}",
+                            token.session_id, token.revision
+                        ));
+                        return;
+                    }
+
+                    diagnostics::write(format_args!(
+                        "bubble.auto_close.fired session={} revision={}",
+                        token.session_id, token.revision
+                    ));
+                    hide_session_on_main(
+                        &main_app,
+                        &state,
+                        &lifecycle,
+                        token.session_id,
+                    );
+                });
+            }
+        }
     }
 }
 
@@ -752,5 +1067,25 @@ mod tests {
         let monitor = monitor_for_target(None, raw_cursor_position())
             .expect("the current desktop monitor should be available");
         assert!(monitor.is_valid());
+    }
+
+    #[test]
+    fn single_timer_reset_replaces_the_previous_deadline() {
+        let started = Instant::now();
+        let mut timer = TimerDeadline::new();
+        timer.schedule(started, Duration::from_secs(5), 1);
+        assert_eq!(timer.take_expired(started + Duration::from_secs(4)), None);
+
+        timer.schedule(started + Duration::from_secs(4), Duration::from_secs(3), 2);
+        assert_eq!(timer.take_expired(started + Duration::from_secs(5)), None);
+        assert_eq!(
+            timer.take_expired(started + Duration::from_secs(7)),
+            Some(2)
+        );
+        assert_eq!(timer.take_expired(started + Duration::from_secs(7)), None);
+
+        timer.schedule(started, Duration::from_secs(3), 3);
+        timer.cancel();
+        assert_eq!(timer.take_expired(started + Duration::from_secs(10)), None);
     }
 }

@@ -37,7 +37,7 @@ use windows::{
 };
 
 use crate::{
-    bubble_state::BubbleState,
+    bubble_state::{BubbleInputEvent, BubbleState},
     bubble_window::{self, ScreenBounds},
     diagnostics,
     keyboard_hook::{
@@ -182,7 +182,15 @@ fn context_worker_main(
         if let Some(command) = command {
             match command {
                 ContextCommand::RawKey(event) => {
-                    handle_raw_key(&mut state, event);
+                    if let Some(activity) = handle_raw_key(&mut state, event) {
+                        bubble_window::handle_active_bubble_input(
+                            &app,
+                            &bubble_state,
+                            &lifecycle,
+                            &settings,
+                            activity,
+                        );
+                    }
                 }
                 ContextCommand::ReadNow(reply) => {
                     let outcome = match &automation {
@@ -221,22 +229,22 @@ fn next_worker_deadline(capture: &Option<AtCapture>) -> Option<Instant> {
     }
 }
 
-fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) {
+fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) -> Option<BubbleInputEvent> {
     let is_key_down = event.message == WM_KEYDOWN || event.message == WM_SYSKEYDOWN;
     let is_key_up = event.message == WM_KEYUP || event.message == WM_SYSKEYUP;
     if !is_key_down && !is_key_up {
-        return;
+        return None;
     }
 
     if is_key_up {
         if state.at_latch_vk == Some(event.vk_code) {
             state.at_latch_vk = None;
         }
-        return;
+        return None;
     }
 
     if is_injected(event.flags) {
-        return;
+        return None;
     }
 
     if event.vk_code == VK_BACK.0 as u32 {
@@ -248,11 +256,11 @@ fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) {
             } else {
                 state.capture = None;
             }
-            return;
+            return None;
         }
 
         state.local_buffer.pop();
-        return;
+        return Some(BubbleInputEvent::Backspace);
     }
 
     let translated = translate_key_to_char(&event);
@@ -261,13 +269,19 @@ fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) {
 
     if translated == Some('@') {
         if state.at_latch_vk == Some(event.vk_code) {
-            return;
+            return None;
         }
         state.at_latch_vk = Some(event.vk_code);
         state.capture_generation = state.capture_generation.wrapping_add(1);
         let generation = state.capture_generation;
         let triggered_at = Instant::now();
-        let typed_local = std::mem::take(&mut state.local_buffer);
+        let typed_local = match state.capture.as_ref() {
+            Some(capture) if capture.boundary_seen => {
+                std::mem::take(&mut state.local_buffer)
+            }
+            Some(capture) => capture.typed_domain.clone(),
+            None => std::mem::take(&mut state.local_buffer),
+        };
 
         diagnostics::write(format_args!(
             "hook.at fired generation={} typed_local={:?}",
@@ -284,7 +298,7 @@ fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) {
             boundary_seen: false,
             foreground: None,
         });
-        return;
+        return Some(BubbleInputEvent::NewAt);
     }
 
     if let Some(capture) = state.capture.as_mut() {
@@ -301,16 +315,39 @@ fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) {
                 }
                 None => {}
             }
-            return;
+            return None;
         }
 
         // After a boundary the previous capture is closed; start collecting
         // a possible local part for the next '@' while waiting for finalize.
         update_local_buffer(&mut state.local_buffer, translated);
-        return;
+        return None;
     }
 
     update_local_buffer(&mut state.local_buffer, translated);
+    match translated {
+        Some(character) => Some(BubbleInputEvent::Character(character)),
+        None if !is_non_text_key(event.vk_code) => {
+            state.local_buffer.clear();
+            Some(BubbleInputEvent::Invalid)
+        }
+        None => None,
+    }
+}
+
+fn is_non_text_key(vk_code: u32) -> bool {
+    let vk_code = vk_code as u16;
+    matches!(
+        vk_code,
+        0x09 // Tab
+            | 0x10..=0x12 // Shift, Control, Alt
+            | 0x14 // Caps Lock
+            | 0x1B // Escape
+            | 0x21..=0x2E // Page, End, Home, arrows, Insert, Delete
+            | 0x5B..=0x5D // Windows and Menu keys
+            | 0x90..=0x92 // Num Lock, Scroll Lock, Break
+            | 0xA0..=0xA5 // Left/right Shift, Control, Alt
+    ) || (0x70..=0x87).contains(&vk_code)
 }
 
 fn update_local_buffer(local_buffer: &mut String, translated: Option<char>) {

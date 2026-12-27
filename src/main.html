@@ -9,7 +9,7 @@
   <body>
     <main class="settings-card">
       <h1>设置</h1>
-      <p class="intro">选择邮箱候选项气泡的显示位置。</p>
+      <p class="intro">设置候选项气泡的显示位置和自动关闭时间。</p>
 
       <form id="settings-form">
         <fieldset class="setting-group">
@@ -35,8 +35,21 @@
           </label>
         </fieldset>
 
+        <fieldset class="setting-group setting-group-spaced">
+          <legend>候选气泡自动关闭时间</legend>
+          <label class="setting-select-row" for="auto-close-seconds">
+            <span>达到设定时间后自动隐藏气泡</span>
+            <select id="auto-close-seconds" name="auto-close-seconds">
+              <option value="3">3 秒</option>
+              <option value="5" selected>5 秒（默认）</option>
+              <option value="10">10 秒</option>
+              <option value="20">20 秒</option>
+            </select>
+          </label>
+        </fieldset>
+
         <p class="hint">
-          全屏场景下会自动回退到当前显示器的屏幕内安全位置。
+          继续输入或滚轮切换会重新计时；无匹配内容时保留 2 秒修正时间。全屏场景下会自动回退到屏幕内安全位置。
         </p>
 
         <div class="actions">

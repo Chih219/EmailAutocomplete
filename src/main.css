@@ -72,6 +72,10 @@ body {
   border: 0;
 }
 
+.setting-group-spaced {
+  margin-top: 20px;
+}
+
 .setting-group legend {
   margin-bottom: 10px;
   color: var(--text-color);
@@ -102,6 +106,28 @@ body {
   height: 16px;
   margin: 0;
   accent-color: #2563eb;
+}
+
+.setting-select-row {
+  display: flex;
+  min-height: 44px;
+  padding: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.04);
+}
+
+.setting-select-row select {
+  min-width: 128px;
+  padding: 6px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 5px;
+  background: var(--card-bg);
+  color: var(--text-color);
+  font: inherit;
 }
 
 .hint {
