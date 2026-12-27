@@ -1,6 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use crate::suffix_ranker::SuffixRanker;
+use crate::{bubble_window::ScreenBounds, suffix_ranker::SuffixRanker};
 
 #[derive(Debug, Clone)]
 pub struct AdoptionRequest {
@@ -23,7 +26,7 @@ pub enum TabKeyAction {
 pub enum BubbleInputEvent {
     Character(char),
     Backspace,
-    Invalid,
+    ClearContext,
     NewAt,
 }
 
@@ -32,16 +35,35 @@ pub enum BubbleInputUpdate {
     Valid {
         session_id: u64,
         candidates: Vec<String>,
+        visible: bool,
     },
     Invalid {
         session_id: u64,
+        visible: bool,
     },
+    Cleared {
+        was_visible: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoCloseMode {
+    Idle,
+    InvalidGrace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoCloseToken {
     pub session_id: u64,
     pub revision: u64,
+    pub mode: AutoCloseMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextExpiryState {
+    Inactive,
+    Waiting(Duration),
+    Expired,
 }
 
 #[derive(Debug)]
@@ -50,12 +72,15 @@ struct BubbleSession {
     local: String,
     typed_domain: String,
     input_buffer: String,
+    focused_bounds: Option<ScreenBounds>,
     candidates: Vec<String>,
     selected_suffix: String,
     candidates_valid: bool,
     visible: bool,
     handling_adoption: bool,
     auto_close_revision: u64,
+    auto_close_mode: Option<AutoCloseMode>,
+    last_activity: Instant,
     is_wechat: bool,
     target_hwnd: Option<isize>,
 }
@@ -100,6 +125,7 @@ impl BubbleState {
         local: String,
         typed_domain: String,
         candidates: Vec<String>,
+        focused_bounds: Option<ScreenBounds>,
         is_wechat: bool,
         target_hwnd: Option<isize>,
     ) -> Option<u64> {
@@ -113,12 +139,15 @@ impl BubbleState {
             local,
             typed_domain: typed_domain.clone(),
             input_buffer: typed_domain,
+            focused_bounds,
             candidates,
             selected_suffix,
             candidates_valid: true,
             visible: false,
             handling_adoption: false,
             auto_close_revision: 0,
+            auto_close_mode: None,
+            last_activity: Instant::now(),
             is_wechat,
             target_hwnd,
         });
@@ -132,6 +161,7 @@ impl BubbleState {
         };
         if let Some(session) = inner.session.as_mut().filter(|session| session.id == session_id) {
             session.visible = true;
+            session.last_activity = Instant::now();
         }
     }
 
@@ -168,6 +198,7 @@ impl BubbleState {
             return false;
         };
         session.selected_suffix = candidate.clone();
+        session.last_activity = Instant::now();
         true
     }
 
@@ -188,6 +219,8 @@ impl BubbleState {
             return TabKeyAction::InterceptOnly;
         }
 
+        session.auto_close_revision = session.auto_close_revision.wrapping_add(1);
+        session.auto_close_mode = None;
         session.handling_adoption = true;
         TabKeyAction::StartAdoption(adoption_request(session))
     }
@@ -209,28 +242,52 @@ impl BubbleState {
             .filter(|candidate| candidate.as_str() == suffix)?
             .clone();
         session.selected_suffix = candidate;
+        session.auto_close_revision = session.auto_close_revision.wrapping_add(1);
+        session.auto_close_mode = None;
         session.handling_adoption = true;
         Some(adoption_request(session))
     }
 
     pub fn apply_input(&self, event: BubbleInputEvent) -> Option<BubbleInputUpdate> {
         let mut inner = self.inner.lock().ok()?;
-        let session_id = {
+        if event == BubbleInputEvent::NewAt {
+            return None;
+        }
+
+        let (session_id, was_visible, cleared) = {
             let session = inner.session.as_mut()?;
-            if !session.visible || session.handling_adoption {
+            if session.handling_adoption {
                 return None;
             }
 
-            match event {
-                BubbleInputEvent::Character(character) => session.input_buffer.push(character),
-                BubbleInputEvent::Backspace => {
-                    session.input_buffer.pop();
+            let session_id = session.id;
+            let was_visible = session.visible;
+            let cleared = match event {
+                BubbleInputEvent::Character(character)
+                    if is_domain_character(character) =>
+                {
+                    session.input_buffer.push(character);
+                    false
                 }
-                BubbleInputEvent::Invalid => session.input_buffer.push('\u{FFFD}'),
-                BubbleInputEvent::NewAt => return None,
+                BubbleInputEvent::Character(_) | BubbleInputEvent::ClearContext => true,
+                BubbleInputEvent::Backspace => {
+                    if session.input_buffer.pop().is_none() {
+                        true
+                    } else {
+                        false
+                    }
+                }
+                BubbleInputEvent::NewAt => unreachable!("handled before locking"),
+            };
+            if !cleared {
+                session.last_activity = Instant::now();
             }
-            session.id
+            (session_id, was_visible, cleared)
         };
+        if cleared {
+            inner.session = None;
+            return Some(BubbleInputUpdate::Cleared { was_visible });
+        }
 
         let input_buffer = inner
             .session
@@ -247,10 +304,14 @@ impl BubbleState {
             .session
             .as_mut()
             .filter(|session| session.id == session_id)?;
+        let visible = session.visible;
 
         if candidates.is_empty() {
             session.candidates_valid = false;
-            return Some(BubbleInputUpdate::Invalid { session_id });
+            return Some(BubbleInputUpdate::Invalid {
+                session_id,
+                visible,
+            });
         }
 
         session.typed_domain = input_buffer;
@@ -260,17 +321,8 @@ impl BubbleState {
         Some(BubbleInputUpdate::Valid {
             session_id,
             candidates,
+            visible,
         })
-    }
-
-    pub fn mark_invalid_for_new_at(&self) -> Option<u64> {
-        let mut inner = self.inner.lock().ok()?;
-        let session = inner.session.as_mut()?;
-        if !session.visible || session.handling_adoption {
-            return None;
-        }
-        session.candidates_valid = false;
-        Some(session.id)
     }
 
     pub fn active_candidates_valid(&self) -> Option<bool> {
@@ -286,7 +338,19 @@ impl BubbleState {
             })
     }
 
-    pub fn bump_auto_close_revision(&self, session_id: Option<u64>) -> Option<AutoCloseToken> {
+    #[cfg(test)]
+    pub fn active_auto_close_mode(&self) -> Option<AutoCloseMode> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.session.as_ref().and_then(|session| session.auto_close_mode))
+    }
+
+    pub fn bump_auto_close_revision(
+        &self,
+        session_id: Option<u64>,
+        mode: AutoCloseMode,
+    ) -> Option<AutoCloseToken> {
         let mut inner = self.inner.lock().ok()?;
         let session = inner.session.as_mut()?;
         if !session.visible || session.handling_adoption {
@@ -296,9 +360,11 @@ impl BubbleState {
             return None;
         }
         session.auto_close_revision = session.auto_close_revision.wrapping_add(1);
+        session.auto_close_mode = Some(mode);
         Some(AutoCloseToken {
             session_id: session.id,
             revision: session.auto_close_revision,
+            mode,
         })
     }
 
@@ -310,6 +376,7 @@ impl BubbleState {
                 inner.session.as_ref().is_some_and(|session| {
                     session.id == token.session_id
                         && session.auto_close_revision == token.revision
+                        && session.auto_close_mode == Some(token.mode)
                         && session.visible
                         && !session.handling_adoption
                 })
@@ -326,6 +393,7 @@ impl BubbleState {
         };
         if session.id != token.session_id
             || session.auto_close_revision != token.revision
+            || session.auto_close_mode != Some(token.mode)
             || !session.visible
             || session.handling_adoption
         {
@@ -336,7 +404,86 @@ impl BubbleState {
         // hides the window. A concurrent reset either changes the revision
         // first or observes a closing session and becomes a no-op.
         session.visible = false;
+        session.auto_close_mode = None;
         true
+    }
+
+    pub fn clear_context(&self) -> Option<bool> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.session.take().map(|session| session.visible)
+    }
+
+    pub fn context_target_hwnd(&self) -> Option<Option<isize>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.session.as_ref().map(|session| session.target_hwnd))
+    }
+
+    pub fn reshow_snapshot(
+        &self,
+        session_id: u64,
+    ) -> Option<(Vec<String>, Option<ScreenBounds>, bool, Option<isize>)> {
+        let inner = self.inner.lock().ok()?;
+        let session = inner
+            .session
+            .as_ref()
+            .filter(|session| session.id == session_id)?;
+        Some((
+            session.candidates.clone(),
+            session.focused_bounds,
+            session.is_wechat,
+            session.target_hwnd,
+        ))
+    }
+
+    pub fn hidden_context_expiry_state(
+        &self,
+        session_id: u64,
+        ttl: Duration,
+    ) -> ContextExpiryState {
+        let Ok(inner) = self.inner.lock() else {
+            return ContextExpiryState::Inactive;
+        };
+        let Some(session) = inner
+            .session
+            .as_ref()
+            .filter(|session| session.id == session_id && !session.visible)
+        else {
+            return ContextExpiryState::Inactive;
+        };
+        let elapsed = session.last_activity.elapsed();
+        if elapsed >= ttl {
+            ContextExpiryState::Expired
+        } else {
+            ContextExpiryState::Waiting(ttl - elapsed)
+        }
+    }
+
+    pub fn clear_expired_hidden_context(&self, session_id: u64, ttl: Duration) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let should_clear = inner.session.as_ref().is_some_and(|session| {
+            session.id == session_id
+                && !session.visible
+                && session.last_activity.elapsed() >= ttl
+        });
+        if should_clear {
+            inner.session = None;
+        }
+        should_clear
+    }
+
+    pub fn expire_stale_context(&self, ttl: Duration) -> Option<bool> {
+        let mut inner = self.inner.lock().ok()?;
+        let stale = inner
+            .session
+            .as_ref()
+            .is_some_and(|session| session.last_activity.elapsed() >= ttl);
+        stale
+            .then(|| inner.session.take().map(|session| session.visible))
+            .flatten()
     }
 
     pub fn finish_session(&self, session_id: u64) -> bool {
@@ -416,6 +563,7 @@ mod tests {
                 "zhang".to_string(),
                 "g".to_string(),
                 candidates,
+                None,
                 true,
                 Some(42),
             )
@@ -459,6 +607,7 @@ mod tests {
                 "zhang".to_string(),
                 "gm".to_string(),
                 candidates.clone(),
+                None,
                 false,
                 Some(7),
             )
@@ -487,6 +636,7 @@ mod tests {
                 "zhang".to_string(),
                 "g".to_string(),
                 state.match_suffixes("g"),
+                None,
                 false,
                 Some(11),
             )
@@ -500,6 +650,7 @@ mod tests {
             BubbleInputUpdate::Valid {
                 session_id: update_session,
                 candidates,
+                ..
             } => {
                 assert_eq!(update_session, session_id);
                 candidates
@@ -510,7 +661,7 @@ mod tests {
 
         assert!(matches!(
             state.apply_input(BubbleInputEvent::Character('z')),
-            Some(BubbleInputUpdate::Invalid { session_id: invalid_session })
+            Some(BubbleInputUpdate::Invalid { session_id: invalid_session, .. })
                 if invalid_session == session_id
         ));
         assert!(matches!(
@@ -523,15 +674,6 @@ mod tests {
             state.apply_input(BubbleInputEvent::Backspace),
             Some(BubbleInputUpdate::Valid { candidates, .. })
                 if candidates == vec!["@gmail.com", "@gmx.com"]
-        ));
-
-        assert!(matches!(
-            state.apply_input(BubbleInputEvent::Character(' ')),
-            Some(BubbleInputUpdate::Invalid { .. })
-        ));
-        assert!(matches!(
-            state.apply_input(BubbleInputEvent::Backspace),
-            Some(BubbleInputUpdate::Valid { .. })
         ));
 
         let request = match state.on_tab_key_down() {
@@ -549,33 +691,44 @@ mod tests {
                 "zhang".to_string(),
                 "g".to_string(),
                 state.match_suffixes("g"),
+                None,
                 false,
                 None,
             )
             .expect("first session");
 
-        assert!(state.bump_auto_close_revision(Some(first_session)).is_none());
+        assert!(state
+            .bump_auto_close_revision(Some(first_session), AutoCloseMode::Idle)
+            .is_none());
         state.mark_visible(first_session);
         let first_token = state
-            .bump_auto_close_revision(Some(first_session))
+            .bump_auto_close_revision(Some(first_session), AutoCloseMode::Idle)
             .expect("first timer token");
         let second_token = state
-            .bump_auto_close_revision(Some(first_session))
+            .bump_auto_close_revision(Some(first_session), AutoCloseMode::InvalidGrace)
             .expect("reset timer token");
         assert!(!state.is_auto_close_current(first_token));
         assert!(state.is_auto_close_current(second_token));
+        assert_eq!(
+            state.active_auto_close_mode(),
+            Some(AutoCloseMode::InvalidGrace)
+        );
         assert!(!state.claim_auto_close(first_token));
         assert!(state.claim_auto_close(second_token));
+        assert!(matches!(
+            state.apply_input(BubbleInputEvent::Character('m')),
+            Some(BubbleInputUpdate::Valid { visible: false, .. })
+        ));
         assert!(state
-            .apply_input(BubbleInputEvent::Character('m'))
+            .bump_auto_close_revision(None, AutoCloseMode::Idle)
             .is_none());
-        assert!(state.bump_auto_close_revision(None).is_none());
 
         let second_session = state
             .begin_session(
                 "zhang".to_string(),
                 String::new(),
                 state.match_suffixes(""),
+                None,
                 false,
                 None,
             )
@@ -592,6 +745,7 @@ mod tests {
                 "zhang".to_string(),
                 String::new(),
                 state.match_suffixes(""),
+                None,
                 false,
                 None,
             )
@@ -617,6 +771,158 @@ mod tests {
         assert!(matches!(
             state.apply_input(BubbleInputEvent::Character('g')),
             Some(BubbleInputUpdate::Valid { .. })
+        ));
+    }
+
+    #[test]
+    fn hard_boundary_and_empty_backspace_clear_the_context() {
+        let state = BubbleState::new();
+        let first = state
+            .begin_session(
+                "zhang".to_string(),
+                String::new(),
+                state.match_suffixes(""),
+                None,
+                false,
+                None,
+            )
+            .expect("session");
+        state.mark_visible(first);
+        assert!(matches!(
+            state.apply_input(BubbleInputEvent::Backspace),
+            Some(BubbleInputUpdate::Cleared {
+                was_visible: true
+            })
+        ));
+        assert!(state.context_target_hwnd().is_none());
+        assert!(state.apply_input(BubbleInputEvent::Character('g')).is_none());
+
+        let second = state
+            .begin_session(
+                "zhang".to_string(),
+                "g".to_string(),
+                state.match_suffixes("g"),
+                None,
+                false,
+                None,
+            )
+            .expect("session");
+        state.mark_visible(second);
+        assert!(matches!(
+            state.apply_input(BubbleInputEvent::Character('!')),
+            Some(BubbleInputUpdate::Cleared {
+                was_visible: true
+            })
+        ));
+    }
+
+    #[test]
+    fn hidden_context_expires_only_after_the_idle_ttl() {
+        let state = BubbleState::new();
+        let session = state
+            .begin_session(
+                "zhang".to_string(),
+                "g".to_string(),
+                state.match_suffixes("g"),
+                None,
+                false,
+                Some(9),
+            )
+            .expect("session");
+        state.mark_visible(session);
+        let token = state
+            .bump_auto_close_revision(Some(session), AutoCloseMode::Idle)
+            .expect("timer token");
+        assert_eq!(
+            state.hidden_context_expiry_state(session, Duration::from_secs(25)),
+            ContextExpiryState::Inactive
+        );
+        assert!(state.claim_auto_close(token));
+        assert!(matches!(
+            state.hidden_context_expiry_state(session, Duration::from_secs(25)),
+            ContextExpiryState::Waiting(_)
+        ));
+        assert_eq!(
+            state.hidden_context_expiry_state(session, Duration::ZERO),
+            ContextExpiryState::Expired
+        );
+        assert!(state.clear_expired_hidden_context(session, Duration::ZERO));
+        assert!(state.context_target_hwnd().is_none());
+    }
+
+    #[test]
+    fn hidden_invalid_prefix_stays_hidden_and_reshow_data_recovers_on_backspace() {
+        let state = BubbleState::new();
+        let session = state
+            .begin_session(
+                "zhang".to_string(),
+                "g".to_string(),
+                state.match_suffixes("g"),
+                None,
+                false,
+                None,
+            )
+            .expect("session");
+        state.mark_visible(session);
+        let token = state
+            .bump_auto_close_revision(Some(session), AutoCloseMode::Idle)
+            .expect("timer token");
+        assert!(state.claim_auto_close(token));
+
+        assert!(matches!(
+            state.apply_input(BubbleInputEvent::Character('z')),
+            Some(BubbleInputUpdate::Invalid {
+                visible: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            state.apply_input(BubbleInputEvent::Backspace),
+            Some(BubbleInputUpdate::Valid {
+                visible: false,
+                candidates,
+                ..
+            }) if !candidates.is_empty()
+        ));
+        let (candidates, focused_bounds, is_wechat, target_hwnd) =
+            state.reshow_snapshot(session).expect("reshow snapshot");
+        assert!(candidates.iter().all(|suffix| suffix.starts_with("@g")));
+        assert_eq!(focused_bounds, None);
+        assert!(!is_wechat);
+        assert_eq!(target_hwnd, None);
+    }
+
+    #[test]
+    fn selection_immediately_invalidates_idle_timer_before_any_timeout() {
+        let state = BubbleState::new();
+        let session = state
+            .begin_session(
+                "zhang".to_string(),
+                "g".to_string(),
+                state.match_suffixes("g"),
+                None,
+                false,
+                None,
+            )
+            .expect("session");
+        state.mark_visible(session);
+        let idle_token = state
+            .bump_auto_close_revision(Some(session), AutoCloseMode::Idle)
+            .expect("idle token");
+        assert_eq!(
+            state.active_auto_close_mode(),
+            Some(AutoCloseMode::Idle)
+        );
+
+        assert!(matches!(
+            state.on_candidate_clicked(0, "@gmail.com"),
+            Some(_)
+        ));
+        assert_eq!(state.active_auto_close_mode(), None);
+        assert!(!state.claim_auto_close(idle_token));
+        assert!(matches!(
+            state.on_tab_key_down(),
+            TabKeyAction::InterceptOnly
         ));
     }
 }

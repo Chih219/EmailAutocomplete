@@ -31,7 +31,10 @@ use windows::Win32::{
 };
 
 use crate::{
-    bubble_state::{AutoCloseToken, BubbleInputEvent, BubbleInputUpdate, BubbleState},
+    bubble_state::{
+        AutoCloseMode, AutoCloseToken, BubbleInputEvent, BubbleInputUpdate,
+        BubbleState, ContextExpiryState,
+    },
     diagnostics,
     settings::{BubblePositionMode, SettingsStore},
     webview_lifecycle::{ManagedWindow, WebViewLifecycle},
@@ -54,6 +57,7 @@ const SAFE_SCREEN_MARGIN: i32 = 8;
 const WECHAT_EDGE_OFFSET: i32 = 24;
 const WECHAT_BOTTOM_INSET: i32 = 180;
 const INVALID_INPUT_GRACE: Duration = Duration::from_secs(2);
+const CONTEXT_IDLE_TTL: Duration = Duration::from_secs(60);
 const BUBBLE_SUBCLASS_ID: usize = 0x4541_4255;
 
 struct AutoCloseJob {
@@ -69,7 +73,19 @@ enum AutoCloseCommand {
     Cancel,
 }
 
+struct ContextExpiryJob {
+    state: BubbleState,
+    session_id: u64,
+    delay: Duration,
+}
+
+enum ContextExpiryCommand {
+    Schedule(ContextExpiryJob),
+    Cancel,
+}
+
 static AUTO_CLOSE_TX: OnceLock<Option<Sender<AutoCloseCommand>>> = OnceLock::new();
+static CONTEXT_EXPIRY_TX: OnceLock<Option<Sender<ContextExpiryCommand>>> = OnceLock::new();
 
 struct TimerDeadline<T> {
     current: Option<(Instant, T)>,
@@ -155,10 +171,13 @@ pub fn show_candidates(
         return;
     }
 
+    cancel_auto_close();
+    cancel_context_expiry();
     let Some(session_id) = state.begin_session(
         local,
         typed_domain,
         candidates.clone(),
+        focused_bounds,
         is_wechat,
         target_hwnd,
     ) else {
@@ -181,7 +200,9 @@ pub fn show_candidates(
         ) {
             Ok(()) => {
                 state_on_main.mark_visible(session_id);
-                if let Some(token) = state_on_main.bump_auto_close_revision(Some(session_id)) {
+                if let Some(token) = state_on_main
+                    .bump_auto_close_revision(Some(session_id), AutoCloseMode::Idle)
+                {
                     schedule_auto_close(
                         token,
                         &app_on_main,
@@ -241,7 +262,13 @@ fn hide_session_on_main(
         return;
     }
 
+    hide_window_on_main(app, lifecycle);
+    state.finish_session(session_id);
+}
+
+fn hide_window_on_main(app: &AppHandle, lifecycle: &WebViewLifecycle) {
     cancel_auto_close();
+    cancel_context_expiry();
     let _ = app.emit(BUBBLE_HIDDEN_EVENT, ());
     if let Some(window) = app.get_webview_window(BUBBLE_LABEL) {
         if let Err(error) = window.hide() {
@@ -249,7 +276,119 @@ fn hide_session_on_main(
         }
         lifecycle.on_hidden(app, ManagedWindow::Bubble);
     }
-    state.finish_session(session_id);
+}
+
+fn hide_preserving_context_on_main(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    session_id: u64,
+) {
+    hide_window_on_main(app, lifecycle);
+    schedule_context_expiry(state, session_id);
+}
+
+fn schedule_context_expiry(state: &BubbleState, session_id: u64) {
+    let delay = match state.hidden_context_expiry_state(session_id, CONTEXT_IDLE_TTL) {
+        ContextExpiryState::Waiting(delay) => delay,
+        ContextExpiryState::Expired => Duration::ZERO,
+        ContextExpiryState::Inactive => {
+            return;
+        }
+    };
+    if !state.is_current_session(session_id) {
+        return;
+    }
+    send_context_expiry_command(ContextExpiryCommand::Schedule(ContextExpiryJob {
+        state: state.clone(),
+        session_id,
+        delay,
+    }));
+}
+
+fn cancel_context_expiry() {
+    send_context_expiry_command(ContextExpiryCommand::Cancel);
+}
+
+fn send_context_expiry_command(command: ContextExpiryCommand) {
+    let Some(sender) = context_expiry_sender() else {
+        return;
+    };
+    if sender.send(command).is_err() {
+        diagnostics::write(format_args!("bubble.context.expiry_worker_unavailable"));
+    }
+}
+
+fn context_expiry_sender() -> Option<&'static Sender<ContextExpiryCommand>> {
+    CONTEXT_EXPIRY_TX
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            match thread::Builder::new()
+                .name("email-autocomplete-context-expiry".to_string())
+                .spawn(move || context_expiry_worker(receiver))
+            {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    eprintln!("[bubble] failed to start context expiry worker: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn context_expiry_worker(receiver: Receiver<ContextExpiryCommand>) {
+    let mut timer = TimerDeadline::new();
+    loop {
+        let command = match timer.next_deadline() {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match receiver.recv_timeout(remaining) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match receiver.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+
+        match command {
+            Some(ContextExpiryCommand::Schedule(job)) => {
+                let delay = job.delay;
+                timer.schedule(Instant::now(), delay, job);
+            }
+            Some(ContextExpiryCommand::Cancel) => timer.cancel(),
+            None => {
+                let Some(job) = timer.take_expired(Instant::now()) else {
+                    continue;
+                };
+                match job
+                    .state
+                    .hidden_context_expiry_state(job.session_id, CONTEXT_IDLE_TTL)
+                {
+                    ContextExpiryState::Inactive => {}
+                    ContextExpiryState::Waiting(delay) => {
+                        timer.schedule(Instant::now(), delay, job);
+                    }
+                    ContextExpiryState::Expired => {
+                        if job
+                            .state
+                            .clear_expired_hidden_context(job.session_id, CONTEXT_IDLE_TTL)
+                        {
+                            diagnostics::write(format_args!(
+                                "bubble.context.expired session={} ttl_ms={}",
+                                job.session_id,
+                                CONTEXT_IDLE_TTL.as_millis()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn emit_notice(app: &AppHandle, message: &str) {
@@ -267,21 +406,7 @@ pub fn handle_active_bubble_input(
     event: BubbleInputEvent,
 ) {
     if event == BubbleInputEvent::NewAt {
-        if let Some(session_id) = state.mark_invalid_for_new_at() {
-            diagnostics::write(format_args!(
-                "bubble.input.new_at session={} grace_ms={}",
-                session_id,
-                INVALID_INPUT_GRACE.as_millis()
-            ));
-            schedule_activity_timer(
-                session_id,
-                app,
-                state,
-                lifecycle,
-                INVALID_INPUT_GRACE,
-                "invalid_new_at",
-            );
-        }
+        clear_context_and_hide(app, state, lifecycle);
         return;
     }
 
@@ -289,39 +414,117 @@ pub fn handle_active_bubble_input(
         Some(BubbleInputUpdate::Valid {
             session_id,
             candidates,
+            visible,
         }) => {
-            if let Err(error) = app.emit(CANDIDATES_EVENT, candidates) {
-                eprintln!("[bubble] failed to update candidates after typing: {error}");
-            }
             diagnostics::write(format_args!(
-                "bubble.input.valid session={} event={event:?}",
-                session_id
+                "bubble.input.valid session={} event={event:?} visible={visible}",
+                session_id,
             ));
-            schedule_activity_timer(
-                session_id,
-                app,
-                state,
-                lifecycle,
-                settings.auto_close_duration(),
-                "valid_input",
-            );
+            if visible {
+                if let Err(error) = app.emit(CANDIDATES_EVENT, candidates) {
+                    eprintln!("[bubble] failed to update candidates after typing: {error}");
+                }
+                schedule_activity_timer(
+                    session_id,
+                    app,
+                    state,
+                    lifecycle,
+                    settings.auto_close_duration(),
+                    AutoCloseMode::Idle,
+                    "valid_input",
+                );
+            } else {
+                reshow_hidden_context(
+                    app,
+                    state,
+                    lifecycle,
+                    settings,
+                    session_id,
+                );
+            }
         }
-        Some(BubbleInputUpdate::Invalid { session_id }) => {
+        Some(BubbleInputUpdate::Invalid {
+            session_id,
+            visible,
+        }) => {
             diagnostics::write(format_args!(
-                "bubble.input.invalid session={} event={event:?} grace_ms={}",
+                "bubble.input.invalid session={} event={event:?} visible={} grace_ms={}",
                 session_id,
+                visible,
                 INVALID_INPUT_GRACE.as_millis()
             ));
-            schedule_activity_timer(
-                session_id,
-                app,
-                state,
-                lifecycle,
-                INVALID_INPUT_GRACE,
-                "invalid_input",
-            );
+            if visible {
+                schedule_activity_timer(
+                    session_id,
+                    app,
+                    state,
+                    lifecycle,
+                    INVALID_INPUT_GRACE,
+                    AutoCloseMode::InvalidGrace,
+                    "invalid_input",
+                );
+            }
+        }
+        Some(BubbleInputUpdate::Cleared { was_visible }) => {
+            cancel_auto_close();
+            cancel_context_expiry();
+            if was_visible {
+                let app_on_main = app.clone();
+                let lifecycle_on_main = lifecycle.clone();
+                let _ = app.run_on_main_thread(move || {
+                    hide_window_on_main(&app_on_main, &lifecycle_on_main);
+                });
+            }
         }
         None => {}
+    }
+}
+
+pub fn clear_context_and_hide(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+) {
+    let Some(was_visible) = state.clear_context() else {
+        cancel_auto_close();
+        cancel_context_expiry();
+        return;
+    };
+    cancel_auto_close();
+    cancel_context_expiry();
+    if was_visible {
+        let app_on_main = app.clone();
+        let lifecycle_on_main = lifecycle.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            hide_window_on_main(&app_on_main, &lifecycle_on_main);
+        }) {
+            eprintln!("[bubble] failed to schedule context-clear hide: {error}");
+        }
+    }
+    diagnostics::write(format_args!(
+        "bubble.context.cleared was_visible={was_visible}"
+    ));
+}
+
+pub fn expire_context_if_stale(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+) -> bool {
+    if let Some(was_visible) = state.expire_stale_context(CONTEXT_IDLE_TTL) {
+        cancel_auto_close();
+        cancel_context_expiry();
+        if was_visible {
+            let app_on_main = app.clone();
+            let lifecycle_on_main = lifecycle.clone();
+            let _ = app.run_on_main_thread(move || {
+                hide_window_on_main(&app_on_main, &lifecycle_on_main);
+            });
+        }
+        diagnostics::write(format_args!("bubble.context.expired_by_access"));
+        true
+    } else {
+        false
     }
 }
 
@@ -334,22 +537,81 @@ pub fn schedule_auto_close_for_active(
     let Some(candidates_valid) = state.active_candidates_valid() else {
         return;
     };
-    let delay = if candidates_valid {
-        settings.auto_close_duration()
+    let (mode, delay) = if candidates_valid {
+        (AutoCloseMode::Idle, settings.auto_close_duration())
     } else {
-        INVALID_INPUT_GRACE
+        (AutoCloseMode::InvalidGrace, INVALID_INPUT_GRACE)
     };
-    let Some(token) = state.bump_auto_close_revision(None) else {
+    let Some(token) = state.bump_auto_close_revision(None, mode) else {
         return;
     };
     schedule_auto_close(token, app, state, lifecycle, delay);
     diagnostics::write(format_args!(
-        "bubble.auto_close.reset session={} revision={} delay_ms={} candidates_valid={}",
+        "bubble.auto_close.reset session={} revision={} mode={:?} delay_ms={} candidates_valid={}",
         token.session_id,
         token.revision,
+        mode,
         delay.as_millis(),
         candidates_valid
     ));
+}
+
+fn reshow_hidden_context(
+    app: &AppHandle,
+    state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    settings: &SettingsStore,
+    session_id: u64,
+) {
+    cancel_context_expiry();
+    let Some((candidates, focused_bounds, is_wechat, target_hwnd)) =
+        state.reshow_snapshot(session_id)
+    else {
+        return;
+    };
+    let app_on_main = app.clone();
+    let state_on_main = state.clone();
+    let lifecycle_on_main = lifecycle.clone();
+    let settings_on_main = settings.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        match show_candidates_on_main(
+            &app_on_main,
+            &lifecycle_on_main,
+            &settings_on_main,
+            candidates,
+            focused_bounds,
+            is_wechat,
+            target_hwnd,
+        ) {
+            Ok(()) => {
+                state_on_main.mark_visible(session_id);
+                if let Some(token) =
+                    state_on_main.bump_auto_close_revision(
+                        Some(session_id),
+                        AutoCloseMode::Idle,
+                    )
+                {
+                    schedule_auto_close(
+                        token,
+                        &app_on_main,
+                        &state_on_main,
+                        &lifecycle_on_main,
+                        settings_on_main.auto_close_duration(),
+                    );
+                }
+                diagnostics::write(format_args!(
+                    "bubble.context.reshown session={} is_wechat={}",
+                    session_id, is_wechat
+                ));
+            }
+            Err(error) => {
+                eprintln!("[bubble] failed to reshow hidden context: {error}");
+                schedule_context_expiry(&state_on_main, session_id);
+            }
+        }
+    }) {
+        eprintln!("[bubble] failed to schedule context reshow: {error}");
+    }
 }
 
 pub fn cancel_auto_close() {
@@ -362,16 +624,18 @@ fn schedule_activity_timer(
     state: &BubbleState,
     lifecycle: &WebViewLifecycle,
     delay: Duration,
+    mode: AutoCloseMode,
     reason: &'static str,
 ) {
-    let Some(token) = state.bump_auto_close_revision(Some(session_id)) else {
+    let Some(token) = state.bump_auto_close_revision(Some(session_id), mode) else {
         return;
     };
     schedule_auto_close(token, app, state, lifecycle, delay);
     diagnostics::write(format_args!(
-        "bubble.auto_close.scheduled session={} revision={} delay_ms={} reason={}",
+        "bubble.auto_close.scheduled session={} revision={} mode={:?} delay_ms={} reason={}",
         token.session_id,
         token.revision,
+        mode,
         delay.as_millis(),
         reason
     ));
@@ -472,7 +736,7 @@ fn auto_close_worker(receiver: Receiver<AutoCloseCommand>) {
                         "bubble.auto_close.fired session={} revision={}",
                         token.session_id, token.revision
                     ));
-                    hide_session_on_main(
+                    hide_preserving_context_on_main(
                         &main_app,
                         &state,
                         &lifecycle,
@@ -600,15 +864,14 @@ fn show_candidates_on_main(
         .map_err(|error| format!("failed to position bubble window: {error}"))?;
     }
 
-    app.emit(CANDIDATES_EVENT, candidates)
-        .map_err(|error| format!("failed to emit candidates: {error}"))?;
-
     // The window is configured with focus=false and focusable=false. Never
     // call set_focus() here, so the source application keeps keyboard focus.
     lifecycle.resume_before_show(&window);
     window
         .show()
         .map_err(|error| format!("failed to show bubble window: {error}"))?;
+    app.emit(CANDIDATES_EVENT, candidates)
+        .map_err(|error| format!("failed to emit candidates: {error}"))?;
     lifecycle.restore_normal_after_show(&window);
     diagnostics::write(format_args!(
         "bubble.shown mode={} x={} y={} width={} height={} monitor=({},{},{},{}) fullscreen={} is_wechat={}",

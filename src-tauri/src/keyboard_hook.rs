@@ -12,13 +12,18 @@ use windows::Win32::{
     Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
+        Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-            SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
-            PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+            CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW,
+            PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+            UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HHOOK, KBDLLHOOKSTRUCT,
+            LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+            PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+            WM_APP, WM_KEYDOWN, WM_KEYUP,
+            WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
             WM_SYSKEYUP,
         },
     },
@@ -39,6 +44,12 @@ pub struct RawHookEvent {
     pub modifier_mask: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RawMouseEvent {
+    pub x: i32,
+    pub y: i32,
+}
+
 pub const MODIFIER_SHIFT: u8 = 1;
 pub const MODIFIER_CONTROL: u8 = 2;
 pub const MODIFIER_ALT: u8 = 4;
@@ -46,6 +57,8 @@ pub const MODIFIER_ALT: u8 = 4;
 struct TriggerContext {
     enabled: AtomicBool,
     key_sink: Arc<dyn Fn(RawHookEvent) + Send + Sync>,
+    mouse_sink: Arc<dyn Fn(RawMouseEvent) + Send + Sync>,
+    foreground_sink: Arc<dyn Fn(isize) + Send + Sync>,
     on_tab_key_down: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -54,6 +67,12 @@ static TRIGGER_CONTEXT: OnceLock<Arc<TriggerContext>> = OnceLock::new();
 struct HookCommand {
     enabled: bool,
     reply: SyncSender<Result<(), String>>,
+}
+
+struct HookHandles {
+    keyboard: HHOOK,
+    mouse: HHOOK,
+    foreground_event: HWINEVENTHOOK,
 }
 
 pub struct HookController {
@@ -120,11 +139,15 @@ impl Drop for HookController {
 
 pub fn start(
     key_sink: Arc<dyn Fn(RawHookEvent) + Send + Sync>,
+    mouse_sink: Arc<dyn Fn(RawMouseEvent) + Send + Sync>,
+    foreground_sink: Arc<dyn Fn(isize) + Send + Sync>,
     on_tab_key_down: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<HookController, String> {
     let context = Arc::new(TriggerContext {
         enabled: AtomicBool::new(false),
         key_sink,
+        mouse_sink,
+        foreground_sink,
         on_tab_key_down,
     });
 
@@ -160,7 +183,7 @@ pub fn start(
 }
 
 fn hook_thread_main(command_rx: Receiver<HookCommand>, ready_tx: SyncSender<Result<u32, String>>) {
-    let mut hook = match unsafe { install_hook() } {
+    let mut hook = match unsafe { install_hooks() } {
         Ok(hook) => Some(hook),
         Err(error) => {
             let _ = ready_tx.send(Err(error));
@@ -180,9 +203,7 @@ fn hook_thread_main(command_rx: Receiver<HookCommand>, ready_tx: SyncSender<Resu
     }
 
     if ready_tx.send(Ok(thread_id)).is_err() {
-        if let Some(hook) = hook {
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-        }
+        unhook_all(hook);
         return;
     }
 
@@ -216,18 +237,14 @@ fn hook_thread_main(command_rx: Receiver<HookCommand>, ready_tx: SyncSender<Resu
     if let Some(context) = TRIGGER_CONTEXT.get() {
         context.enabled.store(false, Ordering::Release);
     }
-    if let Some(hook) = hook {
-        if let Err(error) = unsafe { UnhookWindowsHookEx(hook) } {
-            eprintln!("[keyboard-hook] UnhookWindowsHookEx failed: {error}");
-        }
-    }
+    unhook_all(hook);
 }
 
-unsafe fn install_hook() -> Result<HHOOK, String> {
+unsafe fn install_hooks() -> Result<HookHandles, String> {
     let module = unsafe { GetModuleHandleW(None) }
         .map_err(|error| format!("GetModuleHandleW failed: {error}"))?;
 
-    unsafe {
+    let keyboard = unsafe {
         SetWindowsHookExW(
             WH_KEYBOARD_LL,
             Some(keyboard_hook_proc),
@@ -235,26 +252,80 @@ unsafe fn install_hook() -> Result<HHOOK, String> {
             0,
         )
     }
-    .map_err(|error| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {error}"))
+    .map_err(|error| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {error}"))?;
+
+    let mouse = match unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_hook_proc),
+            Some(HINSTANCE(module.0)),
+            0,
+        )
+    } {
+        Ok(mouse) => mouse,
+        Err(error) => {
+            let _ = unsafe { UnhookWindowsHookEx(keyboard) };
+            return Err(format!("SetWindowsHookExW(WH_MOUSE_LL) failed: {error}"));
+        }
+    };
+
+    let foreground_event = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if foreground_event.0.is_null() {
+        let _ = unsafe { UnhookWindowsHookEx(mouse) };
+        let _ = unsafe { UnhookWindowsHookEx(keyboard) };
+        return Err("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) failed".to_string());
+    }
+
+    Ok(HookHandles {
+        keyboard,
+        mouse,
+        foreground_event,
+    })
 }
 
-unsafe fn apply_enabled(hook: &mut Option<HHOOK>, enabled: bool) -> Result<(), String> {
+fn unhook_all(hook: Option<HookHandles>) {
+    let Some(hook) = hook else {
+        return;
+    };
+    let keyboard = unsafe { UnhookWindowsHookEx(hook.keyboard) };
+    let mouse = unsafe { UnhookWindowsHookEx(hook.mouse) };
+    if !unsafe { UnhookWinEvent(hook.foreground_event) }.as_bool() {
+        eprintln!("[keyboard-hook] UnhookWinEvent failed");
+    }
+    if let Err(error) = keyboard {
+        eprintln!("[keyboard-hook] UnhookWindowsHookEx(keyboard) failed: {error}");
+    }
+    if let Err(error) = mouse {
+        eprintln!("[keyboard-hook] UnhookWindowsHookEx(mouse) failed: {error}");
+    }
+}
+
+unsafe fn apply_enabled(
+    hook: &mut Option<HookHandles>,
+    enabled: bool,
+) -> Result<(), String> {
     let Some(context) = TRIGGER_CONTEXT.get() else {
         return Err("keyboard hook context is unavailable".to_string());
     };
 
     if !enabled {
         context.enabled.store(false, Ordering::Release);
-        if let Some(current_hook) = *hook {
-            unsafe { UnhookWindowsHookEx(current_hook) }
-                .map_err(|error| format!("UnhookWindowsHookEx failed: {error}"))?;
-            *hook = None;
-        }
+        unhook_all(hook.take());
         return Ok(());
     }
 
     if hook.is_none() {
-        *hook = Some(unsafe { install_hook() }?);
+        *hook = Some(unsafe { install_hooks() }?);
     }
     context.enabled.store(true, Ordering::Release);
     Ok(())
@@ -270,6 +341,66 @@ unsafe extern "system" fn keyboard_hook_proc(
     }
 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn mouse_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        unsafe { handle_mouse_event(wparam, lparam) };
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe fn handle_mouse_event(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let Some(context) = TRIGGER_CONTEXT.get() else {
+        return false;
+    };
+    if !context.enabled.load(Ordering::Acquire) || lparam.0 == 0 {
+        return false;
+    }
+
+    let message = wparam.0 as u32;
+    if !matches!(
+        message,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+    ) {
+        return false;
+    }
+
+    let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    let injected = LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED;
+    if mouse.flags & injected != 0 {
+        return false;
+    }
+
+    (context.mouse_sink)(RawMouseEvent {
+        x: mouse.pt.x,
+        y: mouse.pt.y,
+    });
+    false
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: windows::Win32::Foundation::HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Some(context) = TRIGGER_CONTEXT.get() else {
+        return;
+    };
+    if context.enabled.load(Ordering::Acquire) {
+        (context.foreground_sink)(hwnd.0 as isize);
+    }
 }
 
 unsafe fn handle_keyboard_event(wparam: WPARAM, lparam: LPARAM) -> bool {

@@ -9,10 +9,11 @@ use std::{
 
 use regex::Regex;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::{
     core::IUnknown,
     Win32::{
+        Foundation::RECT,
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
             COINIT_MULTITHREADED,
@@ -30,7 +31,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 GetForegroundWindow, GetWindowThreadProcessId, LLKHF_INJECTED,
-                LLKHF_LOWER_IL_INJECTED, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                LLKHF_LOWER_IL_INJECTED, GetWindowRect, WM_KEYDOWN, WM_KEYUP,
+                WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     },
@@ -41,7 +43,7 @@ use crate::{
     bubble_window::{self, ScreenBounds},
     diagnostics,
     keyboard_hook::{
-        RawHookEvent, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT,
+        RawHookEvent, RawMouseEvent, MODIFIER_ALT, MODIFIER_CONTROL, MODIFIER_SHIFT,
     },
     platform_info::{self, ForegroundAppInfo},
     settings::SettingsStore,
@@ -84,6 +86,8 @@ impl ContextReadOutcome {
 
 enum ContextCommand {
     RawKey(RawHookEvent),
+    RawMouse(RawMouseEvent),
+    ForegroundChanged(isize),
     ReadNow(SyncSender<ContextReadOutcome>),
 }
 
@@ -115,6 +119,20 @@ impl ContextReader {
         let command_tx = self.command_tx.clone();
         Arc::new(move |event| {
             let _ = command_tx.send(ContextCommand::RawKey(event));
+        })
+    }
+
+    pub fn raw_mouse_sink(&self) -> Arc<dyn Fn(RawMouseEvent) + Send + Sync> {
+        let command_tx = self.command_tx.clone();
+        Arc::new(move |event| {
+            let _ = command_tx.send(ContextCommand::RawMouse(event));
+        })
+    }
+
+    pub fn foreground_sink(&self) -> Arc<dyn Fn(isize) + Send + Sync> {
+        let command_tx = self.command_tx.clone();
+        Arc::new(move |hwnd| {
+            let _ = command_tx.send(ContextCommand::ForegroundChanged(hwnd));
         })
     }
 
@@ -182,6 +200,23 @@ fn context_worker_main(
         if let Some(command) = command {
             match command {
                 ContextCommand::RawKey(event) => {
+                    if bubble_window::expire_context_if_stale(
+                        &app,
+                        &bubble_state,
+                        &lifecycle,
+                    ) {
+                        state.local_buffer.clear();
+                        state.capture = None;
+                    }
+                    if clear_context_if_foreground_changed(
+                        &app,
+                        &bubble_state,
+                        &lifecycle,
+                        None,
+                    ) {
+                        state.local_buffer.clear();
+                        state.capture = None;
+                    }
                     if let Some(activity) = handle_raw_key(&mut state, event) {
                         bubble_window::handle_active_bubble_input(
                             &app,
@@ -191,6 +226,35 @@ fn context_worker_main(
                             activity,
                         );
                     }
+                }
+                ContextCommand::RawMouse(event) => {
+                    if bubble_window::expire_context_if_stale(
+                        &app,
+                        &bubble_state,
+                        &lifecycle,
+                    ) {
+                        state.local_buffer.clear();
+                        state.capture = None;
+                    }
+                    if !mouse_is_over_bubble(&app, event) {
+                        state.local_buffer.clear();
+                        state.capture = None;
+                        bubble_window::clear_context_and_hide(
+                            &app,
+                            &bubble_state,
+                            &lifecycle,
+                        );
+                    }
+                }
+                ContextCommand::ForegroundChanged(hwnd) => {
+                    clear_context_if_foreground_changed(
+                        &app,
+                        &bubble_state,
+                        &lifecycle,
+                        Some(hwnd),
+                    );
+                    state.local_buffer.clear();
+                    state.capture = None;
                 }
                 ContextCommand::ReadNow(reply) => {
                     let outcome = match &automation {
@@ -226,6 +290,42 @@ fn next_worker_deadline(capture: &Option<AtCapture>) -> Option<Instant> {
         (Some(left), None) => Some(left),
         (None, Some(right)) => Some(right),
         (None, None) => None,
+    }
+}
+
+fn mouse_is_over_bubble(app: &AppHandle, event: RawMouseEvent) -> bool {
+    let Some(window) = app.get_webview_window("bubble") else {
+        return false;
+    };
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && event.x >= rect.left
+        && event.x < rect.right
+        && event.y >= rect.top
+        && event.y < rect.bottom
+}
+
+fn clear_context_if_foreground_changed(
+    app: &AppHandle,
+    bubble_state: &BubbleState,
+    lifecycle: &WebViewLifecycle,
+    observed_hwnd: Option<isize>,
+) -> bool {
+    let Some(Some(target_hwnd)) = bubble_state.context_target_hwnd() else {
+        return false;
+    };
+    let current_hwnd = observed_hwnd.or_else(|| {
+        let hwnd = unsafe { GetForegroundWindow() };
+        (!hwnd.0.is_null()).then_some(hwnd.0 as isize)
+    });
+    if current_hwnd.is_some_and(|current| current != target_hwnd) {
+        bubble_window::clear_context_and_hide(app, bubble_state, lifecycle);
+        true
+    } else {
+        false
     }
 }
 
@@ -325,29 +425,37 @@ fn handle_raw_key(state: &mut WorkerState, event: RawHookEvent) -> Option<Bubble
     }
 
     update_local_buffer(&mut state.local_buffer, translated);
+    let command_modifier =
+        event.modifier_mask & (MODIFIER_CONTROL | MODIFIER_ALT) != 0;
     match translated {
-        Some(character) => Some(BubbleInputEvent::Character(character)),
-        None if !is_non_text_key(event.vk_code) => {
+        Some(_) if command_modifier => {
             state.local_buffer.clear();
-            Some(BubbleInputEvent::Invalid)
+            Some(BubbleInputEvent::ClearContext)
         }
-        None => None,
+        Some(character) if is_domain_character(character) => {
+            Some(BubbleInputEvent::Character(character))
+        }
+        Some(_) => {
+            state.local_buffer.clear();
+            Some(BubbleInputEvent::ClearContext)
+        }
+        None if is_modifier_only_key(event.vk_code) => None,
+        None => {
+            state.local_buffer.clear();
+            Some(BubbleInputEvent::ClearContext)
+        }
     }
 }
 
-fn is_non_text_key(vk_code: u32) -> bool {
+fn is_modifier_only_key(vk_code: u32) -> bool {
     let vk_code = vk_code as u16;
     matches!(
         vk_code,
-        0x09 // Tab
-            | 0x10..=0x12 // Shift, Control, Alt
+        0x10..=0x12 // Shift, Control, Alt
             | 0x14 // Caps Lock
-            | 0x1B // Escape
-            | 0x21..=0x2E // Page, End, Home, arrows, Insert, Delete
             | 0x5B..=0x5D // Windows and Menu keys
-            | 0x90..=0x92 // Num Lock, Scroll Lock, Break
             | 0xA0..=0xA5 // Left/right Shift, Control, Alt
-    ) || (0x70..=0x87).contains(&vk_code)
+    )
 }
 
 fn update_local_buffer(local_buffer: &mut String, translated: Option<char>) {

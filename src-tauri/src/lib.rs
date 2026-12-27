@@ -452,6 +452,8 @@ pub fn run() {
 
             let controller = keyboard_hook::start(
                 context_reader.raw_key_sink(),
+                context_reader.raw_mouse_sink(),
+                context_reader.foreground_sink(),
                 on_tab_key_down,
             )
             .map_err(std::io::Error::other)?;
