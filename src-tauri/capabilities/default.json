@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Event permissions for the bubble window",
+  "windows": [
+    "bubble"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}

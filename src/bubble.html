@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EmailAutocomplete Bubble</title>
+    <link rel="stylesheet" href="./bubble.css" />
+  </head>
+  <body>
+    <main id="bubble" class="bubble" hidden>
+      <ul
+        id="candidate-list"
+        class="candidate-list"
+        role="listbox"
+        aria-label="邮箱后缀候选"
+      >
+        <li class="candidate-item" role="option" aria-selected="false" hidden></li>
+        <li class="candidate-item" role="option" aria-selected="false" hidden></li>
+        <li class="candidate-item" role="option" aria-selected="false" hidden></li>
+        <li class="candidate-item" role="option" aria-selected="false" hidden></li>
+        <li class="candidate-item" role="option" aria-selected="false" hidden></li>
+      </ul>
+      <p id="notice" class="notice" hidden></p>
+    </main>
+    <script src="./bubble.js" defer></script>
+  </body>
+</html>
+

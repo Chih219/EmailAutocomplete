@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EmailAutocomplete</title>
+    <link rel="stylesheet" href="./main.css" />
+  </head>
+  <body>
+    <main class="settings-card">
+      <h1>设置</h1>
+      <p class="intro">选择邮箱候选项气泡的显示位置。</p>
+
+      <form id="settings-form">
+        <fieldset class="setting-group">
+          <legend>候选项定位模式</legend>
+
+          <label class="setting-option">
+            <input
+              type="radio"
+              name="bubble-position"
+              value="top_right"
+              checked
+            />
+            <span>屏幕右上角显示（默认）</span>
+          </label>
+
+          <label class="setting-option">
+            <input
+              type="radio"
+              name="bubble-position"
+              value="follow_input"
+            />
+            <span>跟随输入框/鼠标附近显示</span>
+          </label>
+        </fieldset>
+
+        <p class="hint">
+          全屏场景下会自动回退到当前显示器的屏幕内安全位置。
+        </p>
+
+        <div class="actions">
+          <span id="save-status" class="status" role="status" aria-live="polite"></span>
+          <button id="save-button" type="submit">保存设置</button>
+        </div>
+      </form>
+    </main>
+    <script src="./main.js" defer></script>
+  </body>
+</html>
